@@ -227,8 +227,7 @@ def candidates_for(S, k, v, usable, t, m, rel=0.10):
     come back down again.  `rel` sets the smallest departure the level admits.
     """
     b, thr, noise = baseline(S, k)
-    if rel != 0.10:
-        thr = max(thr, rel * b)
+    thr = max(thr, rel * b)
     cands = detect(S, b + thr)
     # A departure in the last stretch may be a slow drift rather than a change:
     # re-derive the baseline from the readings before it and see whether it holds.
