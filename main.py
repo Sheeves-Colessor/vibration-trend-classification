@@ -226,8 +226,10 @@ def classify(t, v):
     active_t = [t[k] for k in active]
     for c in cands:
         j0 = bstart[c]
+        # the first raw reading that is clearly above the level, close to where
+        # the smoothed series left the baseline
         first = above[j0]
-        if first < 0 or first > c:
+        if first < 0 or first > c + 3:
             first = j0
         last = below[first]
         p = pos[usable[first]]
