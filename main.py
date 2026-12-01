@@ -113,20 +113,77 @@ def detect(S, lvl):
     return out
 
 
-def shape(S, c, b, lvl, noise):
+def runs_above(S, lvl):
+    """Maximal stretches of a series that sit above a level."""
+    out = []
+    i = 0
+    n = len(S)
+    while i < n:
+        if S[i] <= lvl:
+            i += 1
+            continue
+        j = i
+        while j < n and S[j] > lvl:
+            j += 1
+        out.append((i, j - 1))
+        i = j
+    return out
+
+
+def excursion(S, a, z, lvl, v, usable, t):
+    """The readings above the level inside an excursion, if it is a real one.
+
+    A genuine elevation is several readings spread over more than a day and
+    clearly above the baseline; a lone glitch or a brief overshoot is not.
+    """
+    n = len(S)
+    hi = [k for k in range(max(0, a - 2), min(n, z + 3)) if v[usable[k]] > lvl]
+    if len(hi) < 2:
+        return None
+    if t[usable[hi[-1]]] - t[usable[hi[0]]] < 1.0:
+        return None
+    return hi
+
+
+def spike_candidates(S, lvl, v, usable, t, b):
+    """Localised elevations that come back down: the shape of a spike."""
+    n = len(S)
+    out = []
+    for a, z in runs_above(S, lvl):
+        if z >= n - 1:
+            continue                     # it runs to the end, no recovery
+        hi = excursion(S, a, z, lvl, v, usable, t)
+        if hi is None:
+            continue                     # a lone reading, not an elevation
+        if med([v[usable[k]] for k in hi]) <= lvl + 0.5 * (lvl - b):
+            continue                     # too small a step to mean anything
+        out.append(a)
+    return out
+
+
+def shape(S, c, b, lvl, noise, v, usable, t):
     """Label of a confirmed change, from the shape after the onset."""
     post = S[c:]
     n = len(post)
+    # an elevation inside the post-onset series that comes back down again
+    for a, z in runs_above(post, lvl):
+        lv = med(post[a:z + 1])
+        if excursion(S, c + a, c + z, lvl, v, usable, t) is None:
+            continue                     # too brief to be a real elevation
+        if lv <= lvl + 0.5 * (lvl - b):
+            continue                     # too small a step to mean anything
+        after = post[z + 1:]
+        if not after:
+            continue                     # no recovery after it
+        rec = med(after[-max(3, len(after) // 3):])
+        # an elevation that comes back towards the earlier baseline is a spike
+        if rec <= b + 0.5 * (lv - b):
+            return "spike_recovery"
     third = max(1, n // 3)
     m1 = med(post[:third])
     m2 = med(post[third:2 * third])
     tail = post[2 * third:] if n > 2 * third else post[-third:]
     m3 = med(tail)
-    tnoise = mad(tail, m3)
-    peak = max(m1, m2, m3)
-    # an elevation that comes back towards the earlier baseline is a spike
-    if peak > lvl and (peak - m3) > max(0.5 * (peak - b), 2.5 * tnoise):
-        return "spike_recovery"
     # a baseline that keeps climbing through the end is a sustained rise
     if (m3 - m2) > max(0.15 * (m2 - b), 3 * noise):
         return "sustained_rise"
@@ -163,21 +220,15 @@ def tail_departure(t, v, usable, active):
     return t[active[-1]] - mid < 7
 
 
-def classify(t, v):
-    """The label and the onset time of one case."""
-    n = len(t)
-    inactive, usable = segment(v)
-    active = [k for k in range(n) if not inactive[k]]
-    if len(active) < 15:
-        return "insufficient_data", None
-    if t[active[-1]] - t[active[0]] < 14:
-        return "insufficient_data", None
-    if len(usable) < 3:
-        return "insufficient_data", None
+def candidates_for(S, k, v, usable, t, m, rel=0.10):
+    """The departure candidates for a baseline window of k readings.
 
-    S = smooth(v, usable)
-    m = len(S)
-    b, thr, noise = baseline(S, max(8, min(30, m // 3)))
+    The first list holds departures that hold, the second the elevations that
+    come back down again.  `rel` sets the smallest departure the level admits.
+    """
+    b, thr, noise = baseline(S, k)
+    if rel != 0.10:
+        thr = max(thr, rel * b)
     cands = detect(S, b + thr)
     # A departure in the last stretch may be a slow drift rather than a change:
     # re-derive the baseline from the readings before it and see whether it holds.
@@ -197,9 +248,20 @@ def classify(t, v):
         else:
             break
     lvl = b + thr
-    if not cands:
-        return "no_change", None
+    # a spike is an elevation that comes back down: the sustained test above
+    # rejects it, so look for those excursions as well
+    spikes = spike_candidates(S, lvl, v, usable, t, b)
+    return sorted(set(cands)), sorted(set(spikes)), b, lvl, noise
 
+
+def look_for_change(cands, S, v, usable, t, active, b, lvl, noise, m):
+    """The first confirmed change among the candidates, if there is one.
+
+    Returns ("change", label, onset), ("short",) when a departure near the end
+    is too short to be a change, or None when nothing holds.
+    """
+    if not cands:
+        return None
     # blocks of elevated smoothed values, and the raw readings inside them
     bstart = [0] * m
     for k in range(m):
@@ -243,10 +305,53 @@ def classify(t, v):
                 onset = 0.5 * (t[usable[last]] + t[usable[first]])
             else:
                 onset = t[usable[first]]
-            return shape(S, c, b, lvl, noise), onset
+            return ("change", shape(S, c, b, lvl, noise, v, usable, t), onset)
         if post_ok:
             # the readings before the onset are too few: a transient, keep looking
             continue
+        return ("short",)
+    return None
+
+
+def classify(t, v):
+    """The label and the onset time of one case."""
+    n = len(t)
+    inactive, usable = segment(v)
+    active = [k for k in range(n) if not inactive[k]]
+    if len(active) < 15:
+        return "insufficient_data", None
+    if t[active[-1]] - t[active[0]] < 14:
+        return "insufficient_data", None
+    if len(usable) < 3:
+        return "insufficient_data", None
+
+    S = smooth(v, usable)
+    m = len(S)
+    # the baseline is the level of the first part of the recording
+    primary = max(8, min(30, m // 3))
+    cands, spikes, b, lvl, noise = candidates_for(S, primary, v, usable, t, m)
+    short = False
+    res = look_for_change(sorted(set(cands) | set(spikes)), S, v, usable, t, active, b, lvl, noise, m)
+    if res is not None:
+        if res[0] == "change":
+            return res[1], res[2]
+        short = True
+    elif not cands and not spikes:
+        # the window may have held the event itself: a shorter one sees the
+        # level of the baseline better.  Its noise estimate is poor, so it asks
+        # for a clearly larger departure.
+        for k in (12,):
+            if k > m:
+                continue
+            c2, s2, b2, lvl2, noise2 = candidates_for(S, k, v, usable, t, m, 0.20)
+            if not c2 and not s2:
+                continue
+            res = look_for_change(sorted(set(c2) | set(s2)), S, v, usable, t, active, b2, lvl2, noise2, m)
+            if res is not None:
+                if res[0] == "change":
+                    return res[1], res[2]
+                short = True
+    if short:
         return "insufficient_data", None
     if tail_departure(t, v, usable, active):
         return "insufficient_data", None
